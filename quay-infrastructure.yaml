@@ -1,0 +1,250 @@
+name: quay-infrastructure
+services:
+  haproxy:
+    image: registry.access.redhat.com/hi/haproxy:3.0.23
+    ports:
+    - "80:8080"
+    - "443:8443"
+    volumes:
+    - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:Z
+    - ./haproxy/bundle.pem:/usr/local/etc/haproxy/certs/bundle.pem:Z
+
+  redis:
+    image: registry.redhat.io/rhel9/redis-7:9.8-1781010226
+    restart: unless-stopped
+
+  quay-db:
+    image: registry.redhat.io/rhel9/postgresql-18:9.8-1781061527
+    environment:
+    - POSTGRESQL_USER=${QUAY_DB_USER:-quay}
+    - POSTGRESQL_PASSWORD=${QUAY_DB_PASSWORD}
+    - POSTGRESQL_DATABASE=${QUAY_DB_NAME:-quay}
+    - POSTGRESQL_MAX_CONNECTIONS=1000
+    - POSTGRESQL_SHARED_BUFFERS=256MB
+    volumes:
+    - ./postgresql:/var/lib/pgsql/data:z
+    restart: unless-stopped
+
+  quay-db-extension-check:
+    image: registry.redhat.io/rhel9/postgresql-18:9.8-1781061527
+    environment:
+    - POSTGRESQL_USER=${QUAY_DB_USER:-quay}
+    - POSTGRESQL_DATABASE=${QUAY_DB_NAME:-quay}
+    - POSTGRESQL_MAX_CONNECTIONS=1000
+    - POSTGRESQL_SHARED_BUFFERS=256MB
+    volumes:
+    - ./postgresql:/var/lib/pgsql/data:z
+    depends_on:
+      quay-db:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+    - |
+      echo "Waiting for PostgreSQL to boot up..."
+      until PGPASSWORD=${QUAY_DB_PASSWORD} psql -h quay-db -d ${QUAY_DB_NAME:-quay} -U ${QUAY_DB_USER:-quay} -c 'SELECT 1;' 2>&1; do
+        echo "Database is still booting, sleeping for 2 seconds..."
+        sleep 2
+      done
+
+      echo "Database up, setting up pg_trgm..."
+      PGPASSWORD=${QUAY_DB_PASSWORD} psql -h quay-db -d ${QUAY_DB_NAME:-quay} -U ${QUAY_DB_USER:-quay} -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+      echo "Database init complete!"
+
+  garage:
+    image: docker.io/dxflrs/garage:v2.3.0
+    volumes:
+    - ./garage/garage.toml:/etc/garage.toml:Z
+    - ./garage/meta:/storage/meta:Z
+    - ./garage/data:/storage/data:Z
+    environment:
+    - GARAGE_DEFAULT_ACCESS_KEY=${GARAGE_ACCESS_KEY}
+    - GARAGE_DEFAULT_SECRET_KEY=${GARAGE_SECRET_KEY}
+    - GARAGE_DEFAULT_BUCKET=${GARAGE_BUCKET_NAME}
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  config-generator:
+    image: registry.redhat.io/ubi10/ubi:latest
+    depends_on:
+      garage:
+        condition: service_healthy
+    volumes:
+    - ./config:/conf/stack:z
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+    - |
+      echo "Generating Quay config file..."
+      CONFIG_PATH="/conf/stack/config.yaml"
+      TMP_PATH="/tmp/config.yaml"
+      BROKEN_CONFIG="/conf/stack/config.yaml.broken"
+
+      # if there is a broken config file, exit immediately
+      if [ -f "$$BROKEN_CONFIG" ]; then
+        echo "Broken configuration file, aboring generation of new config until the file is removed."
+        exit 1
+      fi
+      
+      cat <<EOF > $$TMP_PATH
+      ACTION_LOG_ARCHIVE_LOCATION: "garage"
+      ACTION_LOG_ARCHIVE_PATH: "/logs"
+      ACTION_LOG_ROTATION_THRESHOLD: 4w
+      ALLOW_PULLS_WITHOUT_STRICT_LOGGING: true
+      AUTHENTICATION_TYPE: Database
+      AVATAR_KIND: local
+      BUILDLOGS_REDIS:
+        host: redis
+        port: 6379
+      DATA_MODEL_CACHE_CONFIG:
+        engine: redis
+        redis_config:
+          primary:
+            host: redis
+            port: 6379
+      DATABASE_SECRET_KEY: ${DATABASE_SECRET_KEY}
+      DB_CONNECTION_ARGS:
+        stale_timeout: 180
+        max_connections: 20
+        threadlocals: true
+        autorollback: true
+      DB_URI: postgresql://${QUAY_DB_USER:-quay}:${QUAY_DB_PASSWORD}@quay-db:5432/${QUAY_DB_NAME:-quay}
+      DEFAULT_TAG_EXPIRATION: 2w
+      DISTRIBUTED_STORAGE_CONFIG:
+        garage:
+        - RadosGWStorage
+        - access_key: ${GARAGE_ACCESS_KEY}
+          secret_key: ${GARAGE_SECRET_KEY}
+          bucket_name: ${GARAGE_BUCKET_NAME}
+          region_name: garage
+          hostname: garage
+          port: 3900
+          is_secure: false
+          storage_path: /datastorage/registry
+          signature_version: v4
+          minimum_chunk_size_mb: ${GARAGE_CHUNK_SIZE:-10}
+      DISTRIBUTED_STORAGE_DEFAULT_LOCATIONS: ["garage"]
+      DISTRIBUTED_STORAGE_PREFERENCE: ["garage"]
+      EXTERNAL_TLS_TERMINATION: true
+      FEATURE_ACTION_LOG_ROTATION: true
+      FEATURE_ANONYMOUS_ACCESS: ${ANONYMOUS_ACCESS:-"true"}
+      FEATURE_APP_SPECIFIC_TOKENS: true
+      FEATURE_BUILD_SUPPORT: false
+      FEATURE_CHANGE_TAG_EXPIRATION: true
+      FEATURE_DIRECT_LOGIN: true
+      FEATURE_EXTENDED_REPOSITORY_NAMES: true
+      FEATURE_FIPS: false
+      FEATURE_GITHUB_BUILD: false
+      FEATURE_GITHUB_LOGIN: false
+      FEATURE_GITLAB_BUILD: false
+      FEATURE_GOOGLE_LOGIN: false
+      FEATURE_INVITE_ONLY_USER_CREATION: false
+      FEATURE_MAILING: false
+      FEATURE_NONSUPERUSER_TEAM_SYNCING_SETUP: true
+      FEATURE_PARTIAL_USER_AUTOCOMPLETE: true
+      FEATURE_PROXY_CACHE: true
+      FEATURE_PROXY_STORAGE: true
+      FEATURE_QUOTA_MANAGEMENT: true
+      FEATURE_REPO_MIRROR: true
+      FEATURE_SECURITY_SCANNER: false
+      FEATURE_USER_CREATION: true
+      FEATURE_USER_LAST_ACCESSED: true
+      FEATURE_USER_LOG_ACCESS: true
+      FEATURE_USERNAME_CONFIRMATION: true
+      FRESH_LOGIN_TIMEOUT: 10m
+      LOGS_MODEL: database
+      LOGS_MODEL_CONFIG: {}
+      PREFERRED_URL_SCHEME: https
+      REGISTRY_TITLE: ${REGISTRY_TITLE:-"Quay Container Registry"}
+      REGISTRY_TITLE_SHORT: "Quay"
+      REPO_MIRROR_INTERVAL: 30
+      REPO_MIRROR_TLS_VERIFY: false
+      SECRET_KEY: ${QUAY_SECRET_KEY}
+      SERVER_HOSTNAME: ${SERVER_HOSTNAME}
+      SETUP_COMPLETE: true
+      TESTING: false
+      SUPER_USERS:
+      - ${SUPERUSER_USERNAME:-"superuser"}
+      TAG_EXPIRATION_OPTIONS:
+      - 0s
+      - 1d
+      - 1w
+      - 2w
+      - 4w
+      USER_EVENTS_REDIS:
+        host: redis
+        port: 6379
+      FEATURE_UI_V2: true
+      FEATURE_USER_INITIALIZE: true
+      PERMANENTLY_DELETE_TAGS: true
+      MAXIMUM_LAYER_SIZE: 100G
+      CREATE_NAMESPACE_ON_PUSH: true
+      FEATURE_SUPERUSER_CONFIGDUMP: true
+      EOF
+
+      if [ ! -f "$$CONFIG_PATH" ]; then
+        echo "No configuration found, writing initial config file..."
+        mv $$TMP_PATH $$CONFIG_PATH
+        # set permissions so the file is readable by the Quay user
+        chown -v 1001:1001 "$$CONFIG_PATH"
+        exit 0
+      fi
+
+      if [ "$$(cat "$$CONFIG_PATH")" = "$$(cat "$$TMP_PATH")" ]; then
+        echo "Config exists, no changes detected, proceeding with startup..."
+        # set proper permissions if they are not set
+        chown -v 1001:1001 "$$CONFIG_PATH"
+        exit 0
+      else
+        echo "====================== WARNING ======================"
+        echo "The existing config.yaml does not match your current environment variables!"
+
+        echo "Installing diffutils to show differences..."
+        yum -y install diffutils >/dev/null 2>&1 || true
+        
+        # Print the diff (Alpine's busybox includes a basic diff command)
+        if command -v diff >/dev/null 2>&1; then
+          echo "Showing differences ( < Existing File | > New Environment Values ):"
+          echo "-----------------------------------------------------"
+        
+          diff "$$CONFIG_PATH" "$$TMP_PATH"
+          
+          echo "-----------------------------------------------------"
+        else
+          echo "Could not fetch diffutils, configurations do not match."
+        fi
+        echo "ABORTING: Quay startup prevented to avoid silent overwrites."
+        echo "Configuration file renamed to config.yaml.broken."
+        echo "Please manually resolve the differences or delete ./quay-config/config.yaml.broken"
+        echo "====================================================="
+
+        mv "$$CONFIG_PATH" "$$CONFIG_PATH.broken"
+        # Exit with failure. This tells Podman Compose NOT to start Quay.
+        exit 1
+      fi
+
+  quay:
+    image: registry.redhat.io/quay/quay-rhel9:v3.17.3
+    deploy:
+      replicas: 1
+    volumes:
+    - ./config/:/conf/stack:z
+    environment:
+    - WORKER_COUNT_REGISTRY=${WORKER_COUNT_REGISTRY:-8}
+    - WORKER_COUNT_WEB=${WORKER_COUNT_WEB:-4}
+    - WORKER_COUNT_SECSCAN=2
+    - DEBUGLOG=${ENABLE_DEBUGGING:-"false"}
+    depends_on:
+      quay-db:
+        condition: service_started
+      redis:
+        condition: service_started
+      garage:
+        condition: service_started
+      config-generator:
+        condition: service_completed_successfully
+      quay-db-extension-check:
+        condition: service_completed_successfully
